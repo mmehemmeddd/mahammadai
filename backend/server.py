@@ -132,75 +132,107 @@ def verify_google_token(id_token):
 
 # Gemini API Çağırışı
 def map_gemini_model(m):
-    if not m or m in ["gemini-1.5-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"]:
-        return "gemini-flash-lite-latest"
-    if m in ["gemini-1.5-pro", "gemini-2.5-pro"]:
-        return "gemini-pro-latest"
+    if not m or m == "gemini-1.5-flash":
+        return "gemini-2.5-flash"
+    if m == "gemini-3.5-flash-lite":
+        return "gemini-2.5-flash-lite"
+    if m == "gemini-1.5-pro":
+        return "gemini-2.5-pro"
     return m
 
+def build_gemini_contents(messages):
+    recent = messages[-14:] if isinstance(messages, list) else []
+    formatted = []
+    for msg in recent:
+        if not isinstance(msg, dict):
+            continue
+        text = str(msg.get("content") or "").strip()
+        if not text:
+            continue
+        r = msg.get("role", "user")
+        role = "model" if r in ("assistant", "model") else "user"
+        if not formatted and role == "model":
+            continue
+        if formatted and formatted[-1]["role"] == role:
+            formatted[-1]["parts"][0]["text"] += "\n\n" + text
+        else:
+            formatted.append({"role": role, "parts": [{"text": text}]})
+    if not formatted:
+        formatted.append({"role": "user", "parts": [{"text": "Salam"}]})
+    return formatted
+
+def extract_gemini_reply_text(res_data):
+    candidates = res_data.get("candidates") or []
+    if not candidates or "content" not in candidates[0]:
+        return ""
+    parts = candidates[0]["content"].get("parts") or []
+    non_thought = "".join(
+        p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+    )
+    if non_thought.strip():
+        return non_thought
+    return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str))
+
 def call_gemini_api(effective_key, target_model, messages, system_prompt):
-    target_model = map_gemini_model(target_model)
-    formatted_contents = []
-    if isinstance(messages, list):
-        for msg in messages:
-            r = msg.get("role", "user")
-            role = "model" if r == "assistant" else ("user" if r == "system" else r)
-            formatted_contents.append({
-                "role": role,
-                "parts": [{"text": msg.get("content", "")}]
-            })
-    
-    if not formatted_contents:
-        formatted_contents = [{"role": "user", "parts": [{"text": "Salam"}]}]
-        
+    clean_key = "".join(str(effective_key or "").split())
+    primary_model = map_gemini_model(target_model)
+    fallback_chain = []
+    for candidate_m in [primary_model, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-lite-latest", "gemini-2.0-flash"]:
+        if candidate_m not in fallback_chain:
+            fallback_chain.append(candidate_m)
+
     req_body = {
-        "contents": formatted_contents,
+        "contents": build_gemini_contents(messages),
         "generationConfig": {
             "temperature": 0.7,
-            "maxOutputTokens": 2048
+            "maxOutputTokens": 4096
         }
     }
     if system_prompt:
         req_body["system_instruction"] = {
             "parts": [{"text": system_prompt}]
         }
-        
+
     data_bytes = json.dumps(req_body).encode("utf-8")
-    
-    def do_call(cur_model, is_retry=False):
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cur_model}:generateContent?key={effective_key}"
+    last_err = "Cavab alına bilmədi."
+
+    for cur_model in fallback_chain:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(cur_model)}:generateContent?key={urllib.parse.quote(clean_key)}"
         req = urllib.request.Request(
             url,
             data=data_bytes,
             headers={"Content-Type": "application/json", "User-Agent": "Mahammad-AI-Python"}
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=40) as resp:
                 res_data = json.loads(resp.read().decode("utf-8"))
                 if "error" in res_data:
-                    if not is_retry and ("not found" in res_data["error"].get("message", "") or "no longer available" in res_data["error"].get("message", "")):
-                        return do_call("gemini-flash-lite-latest", True)
-                    return None, res_data["error"].get("message", "Açar etibarsızdır və ya kvota bitib.")
-                candidates = res_data.get("candidates", [])
-                reply_text = "Cavab alına bilmədi."
-                if candidates and "content" in candidates[0]:
-                    parts = candidates[0]["content"].get("parts", [])
-                    if parts:
-                        reply_text = parts[0].get("text", "")
-                return reply_text, None
+                    err_msg = res_data["error"].get("message", "Açar etibarsızdır və ya kvota bitib.")
+                    if "API key not valid" in err_msg or "API_KEY_INVALID" in err_msg:
+                        return None, "Daxil etdiyiniz Gemini API açarı yanlışdır."
+                    last_err = err_msg
+                    continue
+                reply_text = extract_gemini_reply_text(res_data)
+                if reply_text.strip():
+                    return reply_text, None
+                last_err = "Model boş cavab qaytardı."
         except urllib.error.HTTPError as e:
             try:
                 err_json = json.loads(e.read().decode("utf-8"))
                 err_msg = err_json.get("error", {}).get("message", e.reason)
-                if not is_retry and (e.code == 404 or "not found" in err_msg or "no longer available" in err_msg):
-                    return do_call("gemini-flash-lite-latest", True)
-                return None, err_msg
             except Exception:
-                return None, f"HTTP Xətası {e.code}: {e.reason}"
+                err_msg = f"HTTP Xətası {e.code}: {e.reason}"
+            if e.code == 400 and ("API key not valid" in err_msg or "API_KEY_INVALID" in err_msg):
+                return None, "Daxil etdiyiniz Gemini API açarı yanlışdır."
+            last_err = err_msg
+            if e.code in (404, 429, 500, 502, 503, 504) or "not found" in err_msg or "no longer available" in err_msg or "quota" in err_msg.lower() or "RESOURCE_EXHAUSTED" in err_msg:
+                continue
+            return None, err_msg
         except Exception as e:
-            return None, str(e)
+            last_err = str(e)
+            continue
 
-    return do_call(target_model, False)
+    return None, last_err
 
 # Xüsusi HTTP Server Handler
 class AppHandler(SimpleHTTPRequestHandler):

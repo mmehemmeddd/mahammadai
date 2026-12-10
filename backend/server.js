@@ -149,6 +149,81 @@ function authenticateAdmin(req, res, next) {
 // ==========================================
 // CHAT API: GEMINI INTEGRATION
 // ==========================================
+function mapGeminiModel(m) {
+    if (!m || m === 'gemini-1.5-flash') return 'gemini-2.5-flash';
+    if (m === 'gemini-3.5-flash-lite') return 'gemini-2.5-flash-lite';
+    if (m === 'gemini-1.5-pro') return 'gemini-2.5-pro';
+    return m;
+}
+
+function buildGeminiContents(messages) {
+    const recent = Array.isArray(messages) ? messages.slice(-14) : [];
+    const formatted = [];
+    for (const msg of recent) {
+        const text = (msg && typeof msg.content === 'string') ? msg.content.trim() : '';
+        if (!text) continue;
+        const role = (msg.role === 'assistant' || msg.role === 'model') ? 'model' : 'user';
+        if (formatted.length === 0 && role === 'model') continue;
+        const prev = formatted[formatted.length - 1];
+        if (prev && prev.role === role) {
+            prev.parts[0].text += '\n\n' + text;
+        } else {
+            formatted.push({ role, parts: [{ text }] });
+        }
+    }
+    if (formatted.length === 0) {
+        formatted.push({ role: 'user', parts: [{ text: 'Salam' }] });
+    }
+    return formatted;
+}
+
+function extractGeminiReplyText(result) {
+    const parts = result && result.candidates && result.candidates[0] && result.candidates[0].content && result.candidates[0].content.parts;
+    if (!Array.isArray(parts)) return '';
+    const nonThought = parts
+        .filter(p => !p.thought && typeof p.text === 'string')
+        .map(p => p.text)
+        .join('');
+    if (nonThought.trim()) return nonThought;
+    return parts.map(p => (typeof p.text === 'string' ? p.text : '')).join('');
+}
+
+function callSingleGeminiModel(effectiveKey, curModel, postData) {
+    return new Promise((resolve, reject) => {
+        const options = {
+            hostname: 'generativelanguage.googleapis.com',
+            path: `/v1beta/models/${encodeURIComponent(curModel)}:generateContent?key=${encodeURIComponent(effectiveKey)}`,
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(postData)
+            }
+        };
+
+        const apiReq = https.request(options, (apiRes) => {
+            let data = '';
+            apiRes.on('data', chunk => data += chunk);
+            apiRes.on('end', () => {
+                try {
+                    const result = JSON.parse(data);
+                    if (result.error) {
+                        const err = new Error(result.error.message || 'Açar etibarsızdır və ya kvota bitib.');
+                        err.statusCode = result.error.code || apiRes.statusCode || 400;
+                        return reject(err);
+                    }
+                    resolve(extractGeminiReplyText(result));
+                } catch (parseErr) {
+                    reject(new Error('Gemini cavabı emal edilərkən xəta baş verdi.'));
+                }
+            });
+        });
+
+        apiReq.on('error', (err) => reject(new Error('Gemini serverinə qoşularkən xəta: ' + err.message)));
+        apiReq.write(postData);
+        apiReq.end();
+    });
+}
+
 app.post('/api/chat', async (req, res) => {
     try {
         const { provider, model, messages, systemPrompt, apiKey } = req.body;
@@ -157,7 +232,8 @@ app.post('/api/chat', async (req, res) => {
             return res.status(400).json({ error: 'Yalnız "gemini" provayderi server üzərindən qəbul edilir. Lokal Ollama üçün birbaşa brauzerdən localhost:11434 istifadə olunur.' });
         }
 
-        const effectiveKey = apiKey || process.env.GEMINI_API_KEY || process.env.gemini || process.env.GEMINI || DEFAULT_GEMINI_KEY;
+        const rawKey = apiKey || process.env.GEMINI_API_KEY || process.env.gemini || process.env.GEMINI || DEFAULT_GEMINI_KEY;
+        const effectiveKey = String(rawKey || '').replace(/\s+/g, '');
 
         if (!effectiveKey) {
             return res.status(400).json({
@@ -165,23 +241,11 @@ app.post('/api/chat', async (req, res) => {
             });
         }
 
-        // Gemini üçün mesajları formatla
-        const formattedContents = [];
-        if (Array.isArray(messages)) {
-            messages.forEach(msg => {
-                const role = msg.role === 'assistant' ? 'model' : (msg.role === 'system' ? 'user' : msg.role);
-                formattedContents.push({
-                    role: role,
-                    parts: [{ text: msg.content || '' }]
-                });
-            });
-        }
-
         const requestBody = {
-            contents: formattedContents.length > 0 ? formattedContents : [{ role: 'user', parts: [{ text: 'Salam' }] }],
+            contents: buildGeminiContents(messages),
             generationConfig: {
                 temperature: 0.7,
-                maxOutputTokens: 2048
+                maxOutputTokens: 4096
             }
         };
 
@@ -191,64 +255,45 @@ app.post('/api/chat', async (req, res) => {
             };
         }
 
-        function mapGeminiModel(m) {
-            if (!m || m === 'gemini-1.5-flash' || m === 'gemini-2.5-flash' || m === 'gemini-2.5-flash-lite') return 'gemini-flash-lite-latest';
-            if (m === 'gemini-1.5-pro' || m === 'gemini-2.5-pro') return 'gemini-pro-latest';
-            return m;
-        }
-
-        const targetModel = mapGeminiModel(model);
+        const primaryModel = mapGeminiModel(model);
+        const fallbackChain = [...new Set([
+            primaryModel,
+            'gemini-2.5-flash',
+            'gemini-2.5-flash-lite',
+            'gemini-flash-lite-latest',
+            'gemini-2.0-flash'
+        ])];
         const postData = JSON.stringify(requestBody);
+        let lastErr = null;
 
-        function doCall(curModel, isRetry = false) {
-            const options = {
-                hostname: 'generativelanguage.googleapis.com',
-                path: `/v1beta/models/${curModel}:generateContent?key=${effectiveKey}`,
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Content-Length': Buffer.byteLength(postData)
+        for (const curModel of fallbackChain) {
+            try {
+                const replyText = await callSingleGeminiModel(effectiveKey, curModel, postData);
+                if (replyText && replyText.trim()) {
+                    return res.json({
+                        reply: replyText,
+                        model: curModel,
+                        provider: 'gemini'
+                    });
                 }
-            };
-
-            const apiReq = https.request(options, (apiRes) => {
-                let data = '';
-                apiRes.on('data', chunk => data += chunk);
-                apiRes.on('end', () => {
-                    try {
-                        const result = JSON.parse(data);
-                        if (result.error) {
-                            if (!isRetry && (result.error.code === 404 || result.error.message.includes('not found') || result.error.message.includes('no longer available'))) {
-                                return doCall('gemini-flash-lite-latest', true);
-                            }
-                            return res.status(apiRes.statusCode || 400).json({
-                                error: `Gemini API Xətası: ${result.error.message || 'Açar etibarsızdır və ya kvota bitib.'}`
-                            });
-                        }
-
-                        const candidate = result.candidates && result.candidates[0];
-                        const replyText = candidate?.content?.parts?.[0]?.text || 'Cavab alına bilmədi.';
-
-                        return res.json({
-                            reply: replyText,
-                            model: curModel,
-                            provider: 'gemini'
-                        });
-                    } catch (parseErr) {
-                        return res.status(500).json({ error: 'Gemini cavabı emal edilərkən xəta baş verdi.' });
-                    }
-                });
-            });
-
-            apiReq.on('error', (err) => {
-                return res.status(500).json({ error: 'Gemini serverinə qoşularkən xəta: ' + err.message });
-            });
-
-            apiReq.write(postData);
-            apiReq.end();
+                lastErr = new Error('Model boş cavab qaytardı.');
+            } catch (err) {
+                lastErr = err;
+                const msg = (err && err.message) || '';
+                const code = (err && err.statusCode) || 0;
+                if (code === 400 && (msg.includes('API key not valid') || msg.includes('API_KEY_INVALID'))) {
+                    return res.status(400).json({ error: 'Gemini API Xətası: Daxil etdiyiniz API açarı yanlışdır.' });
+                }
+                if (code === 404 || code === 429 || code === 503 || code >= 500 || msg.includes('not found') || msg.includes('no longer available') || msg.includes('quota') || msg.includes('RESOURCE_EXHAUSTED')) {
+                    continue;
+                }
+                break;
+            }
         }
 
-        doCall(targetModel, false);
+        return res.status((lastErr && lastErr.statusCode) || 400).json({
+            error: `Gemini API Xətası: ${(lastErr && lastErr.message) || 'Cavab alına bilmədi.'}`
+        });
     } catch (err) {
         console.error('[Xəta] Chat API:', err);
         return res.status(500).json({ error: 'Server daxili xətası baş verdi.' });

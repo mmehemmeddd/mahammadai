@@ -90,71 +90,126 @@ function verifyGoogleToken(idToken) {
 }
 
 function mapGeminiModel(m) {
-    if (!m || m === 'gemini-1.5-flash' || m === 'gemini-2.5-flash' || m === 'gemini-2.5-flash-lite') return 'gemini-flash-lite-latest';
-    if (m === 'gemini-1.5-pro' || m === 'gemini-2.5-pro') return 'gemini-pro-latest';
+    if (!m || m === 'gemini-1.5-flash') return 'gemini-2.5-flash';
+    if (m === 'gemini-3.5-flash-lite') return 'gemini-2.5-flash-lite';
+    if (m === 'gemini-1.5-pro') return 'gemini-2.5-pro';
     return m;
 }
 
-function requestGeminiChat(effectiveKey, model, messages, systemPrompt) {
-    return new Promise((resolve, reject) => {
-        const targetModel = mapGeminiModel(model);
-        const formattedContents = [];
-        if (Array.isArray(messages)) {
-            messages.forEach(msg => {
-                const role = msg.role === 'assistant' ? 'model' : (msg.role === 'system' ? 'user' : msg.role);
-                formattedContents.push({ role, parts: [{ text: msg.content || '' }] });
-            });
+function buildGeminiContents(messages) {
+    const recent = Array.isArray(messages) ? messages.slice(-14) : [];
+    const formatted = [];
+    for (const msg of recent) {
+        const text = (msg && typeof msg.content === 'string') ? msg.content.trim() : '';
+        if (!text) continue;
+        const role = (msg.role === 'assistant' || msg.role === 'model') ? 'model' : 'user';
+        if (formatted.length === 0 && role === 'model') continue;
+        const prev = formatted[formatted.length - 1];
+        if (prev && prev.role === role) {
+            prev.parts[0].text += '\n\n' + text;
+        } else {
+            formatted.push({ role, parts: [{ text }] });
         }
+    }
+    if (formatted.length === 0) {
+        formatted.push({ role: 'user', parts: [{ text: 'Salam' }] });
+    }
+    return formatted;
+}
 
-        const requestBody = {
-            contents: formattedContents.length > 0 ? formattedContents : [{ role: 'user', parts: [{ text: 'Salam' }] }],
-            generationConfig: { temperature: 0.7, maxOutputTokens: 2048 }
+function extractGeminiReplyText(result) {
+    const parts = result && result.candidates && result.candidates[0] && result.candidates[0].content && result.candidates[0].content.parts;
+    if (!Array.isArray(parts)) return '';
+    const nonThought = parts
+        .filter(p => !p.thought && typeof p.text === 'string')
+        .map(p => p.text)
+        .join('');
+    if (nonThought.trim()) return nonThought;
+    return parts.map(p => (typeof p.text === 'string' ? p.text : '')).join('');
+}
+
+function callSingleGeminiModel(effectiveKey, currentModel, postData) {
+    return new Promise((resolve, reject) => {
+        const options = {
+            hostname: 'generativelanguage.googleapis.com',
+            path: `/v1beta/models/${encodeURIComponent(currentModel)}:generateContent?key=${encodeURIComponent(effectiveKey)}`,
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(postData)
+            }
         };
 
-        if (systemPrompt) {
-            requestBody.system_instruction = { parts: [{ text: systemPrompt }] };
-        }
-
-        const postData = JSON.stringify(requestBody);
-
-        function doRequest(currentModel, isRetry = false) {
-            const options = {
-                hostname: 'generativelanguage.googleapis.com',
-                path: `/v1beta/models/${currentModel}:generateContent?key=${effectiveKey}`,
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Content-Length': Buffer.byteLength(postData)
-                }
-            };
-
-            const req = https.request(options, (res) => {
-                let data = '';
-                res.on('data', chunk => data += chunk);
-                res.on('end', () => {
-                    try {
-                        const result = JSON.parse(data);
-                        if (result.error) {
-                            if (!isRetry && (result.error.code === 404 || result.error.message.includes('not found') || result.error.message.includes('no longer available'))) {
-                                return doRequest('gemini-flash-lite-latest', true);
-                            }
-                            return reject(new Error(result.error.message || 'Gemini API açarı etibarsızdır.'));
-                        }
-                        const text = result.candidates?.[0]?.content?.parts?.[0]?.text || 'Cavab alınmadı.';
-                        resolve({ reply: text, model: currentModel, provider: 'gemini' });
-                    } catch (err) {
-                        reject(err);
+        const req = https.request(options, (res) => {
+            let data = '';
+            res.on('data', chunk => data += chunk);
+            res.on('end', () => {
+                try {
+                    const result = JSON.parse(data);
+                    if (result.error) {
+                        const err = new Error(result.error.message || 'Gemini API xətası.');
+                        err.statusCode = result.error.code || res.statusCode || 400;
+                        return reject(err);
                     }
-                });
+                    const text = extractGeminiReplyText(result);
+                    resolve(text);
+                } catch (err) {
+                    reject(err);
+                }
             });
+        });
 
-            req.on('error', reject);
-            req.write(postData);
-            req.end();
-        }
-
-        doRequest(targetModel, false);
+        req.on('error', reject);
+        req.write(postData);
+        req.end();
     });
+}
+
+async function requestGeminiChat(rawKey, model, messages, systemPrompt) {
+    const effectiveKey = String(rawKey || '').replace(/\s+/g, '');
+    const primaryModel = mapGeminiModel(model);
+    const fallbackChain = [...new Set([
+        primaryModel,
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+        'gemini-flash-lite-latest',
+        'gemini-2.0-flash'
+    ])];
+
+    const requestBody = {
+        contents: buildGeminiContents(messages),
+        generationConfig: { temperature: 0.7, maxOutputTokens: 4096 }
+    };
+
+    if (systemPrompt) {
+        requestBody.system_instruction = { parts: [{ text: systemPrompt }] };
+    }
+
+    const postData = JSON.stringify(requestBody);
+    let lastErr = null;
+
+    for (const curModel of fallbackChain) {
+        try {
+            const text = await callSingleGeminiModel(effectiveKey, curModel, postData);
+            if (text && text.trim()) {
+                return { reply: text, model: curModel, provider: 'gemini' };
+            }
+            lastErr = new Error('Gemini modelindən boş cavab gəldi.');
+        } catch (err) {
+            lastErr = err;
+            const msg = (err && err.message) || '';
+            const code = (err && err.statusCode) || 0;
+            if (code === 400 && (msg.includes('API key not valid') || msg.includes('API_KEY_INVALID'))) {
+                throw new Error('Gemini API açarı yanlışdır. Zəhmət olmasa Google AI Studio açarınızı yoxlayın.');
+            }
+            if (code === 404 || code === 429 || code === 503 || code >= 500 || msg.includes('not found') || msg.includes('no longer available') || msg.includes('quota') || msg.includes('RESOURCE_EXHAUSTED')) {
+                continue;
+            }
+            throw err;
+        }
+    }
+
+    throw lastErr || new Error('Gemini API cavab vermədi.');
 }
 
 exports.handler = async (event, context) => {
